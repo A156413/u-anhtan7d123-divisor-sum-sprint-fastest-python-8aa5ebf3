@@ -4,10 +4,14 @@ Strategy, tuned for the mix the brief names (primes, semiprimes, prime
 powers, smooth composites):
 
 * strip small prime factors by direct trial division,
-* spot perfect squares with isqrt so squares of large primes never
-  reach the rho search,
-* decide primality with the seven Miller-Rabin bases that are
-  deterministic for every n < 2^64 (built-in pow does the modular
+* take one gcd against the primorial of the primes 101..997 to reveal
+  every mid-sized prime factor at once (skipped when trial division
+  already proved the leftover prime),
+* spot perfect squares and cubes with exact root checks so prime
+  powers never reach the rho search,
+* decide primality with Miller-Rabin bases tiered by size (the
+  seven-base set deterministic for every n < 2^64 only where the
+  smaller proven sets run out; built-in pow does the modular
   exponentiation in C),
 * split what is left with Pollard's rho in Brent's form, batching the
   gcd over 128 steps, retrying with the next polynomial constant
@@ -41,8 +45,14 @@ SMALL_PRIMES = tuple(_PRIMES[:25])
 MID_PRIMES = _PRIMES[25:]
 MID_PRIMORIAL = prod(MID_PRIMES)
 
-# Deterministic for n < 2^64.
-MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+# Miller-Rabin base sets, each proven deterministic below its bound.
+# The last set decides every n < 2^64; the smaller ones save two to
+# four modular exponentiations on the many mid-sized leftovers.
+MR_TIERS = (
+    (4759123141, (2, 7, 61)),
+    (2152302898747, (2, 3, 5, 7, 11)),
+)
+MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 RHO_BATCH = 128
 
@@ -52,17 +62,23 @@ def is_prime(n):
     d = n - 1
     s = (d & -d).bit_length() - 1
     d >>= s
-    # Bases 2, 7, 61 are already deterministic below 2^32.
-    for a in MR_BASES if n >= 4294967296 else (2, 7, 61):
-        a %= n
-        if a == 0:
-            continue
+    bases = MR_BASES_64
+    for bound, tier in MR_TIERS:
+        if n < bound:
+            bases = tier
+            break
+    nm1 = n - 1
+    for a in bases:
+        if a >= n:
+            a %= n
+            if a == 0:
+                continue
         x = pow(a, d, n)
-        if x == 1 or x == n - 1:
+        if x == 1 or x == nm1:
             continue
         for _ in range(s - 1):
             x = x * x % n
-            if x == n - 1:
+            if x == nm1:
                 break
         else:
             return False
@@ -86,13 +102,21 @@ def rho_split(n):
             while k < r and g == 1:
                 ys = y
                 step = RHO_BATCH if r - k > RHO_BATCH else r - k
-                # Accumulate four differences between reductions of q:
-                # q stays under ~310 bits, and skipping three of every
-                # four modular multiplications is a small net win.
-                # step is a power of two or RHO_BATCH, so step >= 4
-                # implies step is a multiple of 4.
-                if step >= 4:
-                    for _ in range(step // 4):
+                # Accumulate eight differences between reductions of
+                # q: q stays under ~560 bits, and skipping seven of
+                # every eight modular multiplications is a small net
+                # win.  step is a power of two or RHO_BATCH, so
+                # step >= 8 implies step is a multiple of 8.
+                if step >= 8:
+                    for _ in range(step // 8):
+                        y = (y * y + c) % n
+                        q *= x - y
+                        y = (y * y + c) % n
+                        q *= x - y
+                        y = (y * y + c) % n
+                        q *= x - y
+                        y = (y * y + c) % n
+                        q *= x - y
                         y = (y * y + c) % n
                         q *= x - y
                         y = (y * y + c) % n
@@ -140,27 +164,19 @@ def collect(n, factors):
             continue
         root = isqrt(m)
         if root * root == m:
-            # Factor the root once, then double its exponents.  The root
-            # may still hide small factors only if m was a square of a
-            # smooth number whose factors were stripped unevenly, which
-            # cannot happen here (stripping removes full powers), but
-            # collect() on the root is correct regardless because the
-            # root's own small factors, if any, are prime-checked and
-            # split below like any other value... except a small prime
-            # root would be reported by is_prime correctly, and a small
-            # composite root splits via rho.  So recursion is safe.
+            # Factor the root once, then double its exponents.  The
+            # root inherits the "no factor <= 997" property, and
+            # collect() handles it like any other leftover.
             sub = {}
             collect(root, sub)
             for p, e in sub.items():
                 factors[p] = factors.get(p, 0) + 2 * e
             continue
-        if is_prime(m):
-            factors[m] = factors.get(m, 0) + 1
-            continue
         # Perfect cube (a prime above 1000 cubed, say): the float cube
         # root is within a couple of units at this size, and checking
-        # the neighbours exactly is far cheaper than rho's ~sqrt(p)
-        # iterations.  Squares were handled above; higher odd powers
+        # the neighbours exactly costs far less than either the
+        # Miller-Rabin test below or rho's ~sqrt(p) iterations, so it
+        # goes first.  Squares were handled above; higher odd powers
         # of a large prime do not fit under 2^62.
         approx = round(m ** (1.0 / 3.0))
         for cand in (approx - 2, approx - 1, approx, approx + 1, approx + 2):
@@ -171,6 +187,9 @@ def collect(n, factors):
                     factors[p] = factors.get(p, 0) + 3 * e
                 break
         else:
+            if is_prime(m):
+                factors[m] = factors.get(m, 0) + 1
+                continue
             d = rho_split(m)
             stack.append(d)
             stack.append(m // d)
@@ -180,8 +199,12 @@ def sigma(n):
     """Sum of all positive divisors of n."""
     factors = {}
     m = n
+    proven_prime = False
     for p in SMALL_PRIMES:
         if p * p > m:
+            # No prime at or below sqrt(m) divides m: m is prime and
+            # the primorial gcd below would only confirm it.
+            proven_prime = m > 1
             break
         if m % p == 0:
             e = 0
@@ -191,7 +214,7 @@ def sigma(n):
             factors[p] = e
             if m == 1:
                 break
-    if m > 1:
+    if m > 1 and not proven_prime:
         # One gcd against the primorial of 101..997: the result holds
         # each prime in that range dividing m, once.  Factor that
         # (small) gcd by trial division and divide the full powers
@@ -220,16 +243,17 @@ def sigma(n):
                     e += 1
                 factors[rest] = e
     if m > 1:
-        if m < 1000000:
-            # No prime factor at or below 997 remains, and a composite
-            # below 10^6 would need one: m is prime.
+        if proven_prime or m < 1000000:
+            # Either trial division proved it, or no prime factor at
+            # or below 997 remains and a composite below 10^6 would
+            # need one: m is prime.
             factors[m] = factors.get(m, 0) + 1
         else:
             collect(m, factors)
     total = 1
     for p, e in factors.items():
-        # 1 + p + ... + p^e
-        total *= (pow(p, e + 1) - 1) // (p - 1)
+        # 1 + p + ... + p^e; the e == 1 case is the common one.
+        total *= p + 1 if e == 1 else (pow(p, e + 1) - 1) // (p - 1)
     return total
 
 
@@ -237,10 +261,11 @@ def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = None
-    for entry in os.listdir(in_dir):
-        if entry.endswith(".in"):
-            name = entry
-            break
+    with os.scandir(in_dir) as entries:
+        for entry in entries:
+            if entry.name.endswith(".in"):
+                name = entry.name
+                break
     with open(os.path.join(in_dir, name), "rb") as fh:
         tokens = fh.read().split()
     count = int(tokens[0]) if tokens else 0
