@@ -1,259 +1,289 @@
-"""Sum of divisors sigma(X) for up to 128 integers below 2^62.
+"""Exact divisor sums sigma(X) for up to 128 integers X < 2^62.
 
-Strategy, tuned for the mix the brief names (primes, semiprimes, prime
-powers, smooth composites):
+Fresh rewrite (round 0249).  The factorisation pipeline is:
 
-* strip small prime factors by direct trial division,
-* take one gcd against the primorial of the primes 101..997 to reveal
-  every mid-sized prime factor at once (skipped when trial division
-  already proved the leftover prime),
-* spot perfect squares and cubes with exact root checks so prime
-  powers never reach the rho search,
-* decide primality with Miller-Rabin bases tiered by size (the
-  seven-base set deterministic for every n < 2^64 only where the
-  smaller proven sets run out; built-in pow does the modular
-  exponentiation in C),
-* split what is left with Pollard's rho in Brent's form, batching the
-  gcd over 128 steps, retrying with the next polynomial constant
-  whenever a cycle closes without exposing a factor.
+1. One gcd against the primorial of every prime up to 997.  That single
+   C-level gcd exposes all small prime factors at once, which is far
+   cheaper than trial-dividing by 168 primes in Python (and cheaper
+   than trial division to 97 followed by a second, mid-range gcd).
+   The gcd itself is then split by trial division -- it only ever
+   contains distinct small primes, and the loop stops as soon as the
+   remaining cofactor must be prime -- and each prime's full power is
+   divided out of X while its geometric-series factor
+   1 + p + ... + p^e is multiplied into the running answer.
+2. Whatever is left has no prime factor at or below 997, so a leftover
+   below 10^6 is necessarily prime.  Larger leftovers get an exact
+   perfect-square test (isqrt), then a deterministic Miller-Rabin
+   test whose base set is tiered by size: three bases below
+   4,759,123,141, four below 1,122,004,669,633, five below
+   2,152,302,898,747, and the seven bases that decide every integer
+   below 2^64 above that.  The built-in three-argument pow does the
+   modular exponentiations in C.
+3. A composite leftover is checked for being a perfect cube (float
+   cube root, verified exactly on the neighbouring integers) so prime
+   cubes never enter the rho search, and only then split with
+   Pollard's rho in Brent's form: differences are accumulated into a
+   product eight at a time between reductions, one gcd is taken per
+   batch of 128 steps, and if a polynomial cycle closes without
+   exposing a factor the next constant is tried.  Splits are pushed
+   on a stack and each piece goes through the same square / primality
+   / cube / rho treatment, with exponents merged in a small dict so
+   repeated large primes (p^2 q and the like) are counted correctly.
 
-Only the standard library is used.  Input comes from the single .in
-file in MAKEFUN_INPUT_DIR (default /input); answers go to the matching
-.out file in MAKEFUN_OUTPUT_DIR (default /output).
+Input is the single .in file in MAKEFUN_INPUT_DIR (default /input):
+a count N followed by N integers.  Answers, one per line in input
+order, go to the matching .out file in MAKEFUN_OUTPUT_DIR (default
+/output).  Repeated inputs are answered from a cache.  Standard
+library only; the program is fully deterministic.
 """
 
 import os
 from math import gcd, isqrt, prod
 
 
-def _primes_upto(limit):
-    sieve = bytearray(b"\x01") * (limit + 1)
-    sieve[0:2] = b"\x00\x00"
-    for i in range(2, isqrt(limit) + 1):
-        if sieve[i]:
-            sieve[i * i:limit + 1:i] = b"\x00" * len(range(i * i, limit + 1, i))
-    return [i for i in range(2, limit + 1) if sieve[i]]
+def _sieve(limit):
+    """All primes up to `limit`, by a bytearray sieve of Eratosthenes."""
+    flags = bytearray(b"\x01") * (limit + 1)
+    flags[0:2] = b"\x00\x00"
+    for step in range(2, isqrt(limit) + 1):
+        if flags[step]:
+            start = step * step
+            flags[start:limit + 1:step] = b"\x00" * len(
+                range(start, limit + 1, step)
+            )
+    return tuple(value for value in range(2, limit + 1) if flags[value])
 
 
-_PRIMES = _primes_upto(1000)
-# Trial-divide by the primes up to 97 directly (25 cheap remainders),
-# then take one gcd against the product of the primes from 101 to 997:
-# that single C-level gcd (~1 us) reveals every prime factor in that
-# range at once, where 143 more trial divisions would cost ~9 us and
-# rho would need up to sqrt(997) ~ 32 iterations to find one.
-SMALL_PRIMES = tuple(_PRIMES[:25])
-MID_PRIMES = _PRIMES[25:]
-MID_PRIMORIAL = prod(MID_PRIMES)
+PRIMES = _sieve(997)
+PRIMORIAL = prod(PRIMES)
 
-# Miller-Rabin base sets, each proven deterministic below its bound.
-# The last set decides every n < 2^64; the smaller ones save two to
-# four modular exponentiations on the many mid-sized leftovers.
-MR_TIERS = (
+# Deterministic Miller-Rabin base sets, smallest first.  Each tuple is
+# (exclusive upper bound, bases); anything at or above the last bound
+# uses BASES_64, which decides every n < 2^64.  Callers only pass odd
+# n >= 10^6 with no prime factor <= 997, so every base below is
+# already reduced modulo n (the largest, 1,795,265,022, is only used
+# for n >= 2,152,302,898,747).
+BASE_TIERS = (
     (4759123141, (2, 7, 61)),
+    (1122004669633, (2, 13, 23, 1662803)),
     (2152302898747, (2, 3, 5, 7, 11)),
 )
-MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
-
-RHO_BATCH = 128
+BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
 def is_prime(n):
-    """Deterministic Miller-Rabin for n < 2^64 (n odd, no small factor)."""
-    d = n - 1
-    s = (d & -d).bit_length() - 1
-    d >>= s
-    bases = MR_BASES_64
-    for bound, tier in MR_TIERS:
+    """Deterministic primality for the leftovers described above."""
+    odd_part = n - 1
+    twos = (odd_part & -odd_part).bit_length() - 1
+    odd_part >>= twos
+    bases = BASES_64
+    for bound, tier in BASE_TIERS:
         if n < bound:
             bases = tier
             break
-    nm1 = n - 1
-    for a in bases:
-        if a >= n:
-            a %= n
-            if a == 0:
-                continue
-        x = pow(a, d, n)
-        if x == 1 or x == nm1:
+    minus_one = n - 1
+    for base in bases:
+        value = pow(base, odd_part, n)
+        if value == 1 or value == minus_one:
             continue
-        for _ in range(s - 1):
-            x = x * x % n
-            if x == nm1:
+        for _ in range(twos - 1):
+            value = value * value % n
+            if value == minus_one:
                 break
         else:
             return False
     return True
 
 
-def rho_split(n):
-    """Return a nontrivial factor of composite n via Brent's rho."""
-    c = 1
+
+RHO_BATCH = 128
+
+
+def rho_factor(n):
+    """A nontrivial divisor of composite n, by Brent's Pollard rho.
+
+    The walk is y -> y^2 + c (mod n) starting from 2, with c = 1, 2,
+    ... until a split appears: some inputs make one polynomial's
+    cycle close modulo both factors at once, and those simply move
+    on to the next constant.  Within a batch the differences x - y
+    are multiplied into q eight at a time before q is reduced modulo
+    n, so seven of every eight modular multiplications are skipped
+    while q stays below about 560 bits.
+    """
+    constant = 1
     while True:
         y = 2
-        r = 1
-        q = 1
-        g = 1
-        x = ys = 0
-        while g == 1:
-            x = y
-            for _ in range(r):
-                y = (y * y + c) % n
-            k = 0
-            while k < r and g == 1:
-                ys = y
-                step = RHO_BATCH if r - k > RHO_BATCH else r - k
-                # Accumulate eight differences between reductions of
-                # q: q stays under ~560 bits, and skipping seven of
-                # every eight modular multiplications is a small net
-                # win.  step is a power of two or RHO_BATCH, so
-                # step >= 8 implies step is a multiple of 8.
+        span = 1
+        product = 1
+        divisor = 1
+        anchor = saved = 0
+        while divisor == 1:
+            anchor = y
+            for _ in range(span):
+                y = (y * y + constant) % n
+            done = 0
+            while done < span and divisor == 1:
+                saved = y
+                step = RHO_BATCH if span - done > RHO_BATCH else span - done
                 if step >= 8:
                     for _ in range(step // 8):
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q *= x - y
-                        y = (y * y + c) % n
-                        q = q * (x - y) % n
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product *= anchor - y
+                        y = (y * y + constant) % n
+                        product = product * (anchor - y) % n
                 else:
                     for _ in range(step):
-                        y = (y * y + c) % n
-                        q = q * (x - y) % n
-                g = gcd(q, n)
-                k += RHO_BATCH
-            r <<= 1
-            if r > (1 << 24):
+                        y = (y * y + constant) % n
+                        product = product * (anchor - y) % n
+                divisor = gcd(product, n)
+                done += RHO_BATCH
+            span <<= 1
+            if span > (1 << 24):
                 break
-        if g == n:
-            # The batch swallowed both factors (or the cycle closed):
-            # replay the last batch one step at a time.
-            g = 1
-            guard = 0
-            while g == 1 and guard <= RHO_BATCH + 2:
-                ys = (ys * ys + c) % n
-                g = gcd(x - ys, n)
-                guard += 1
-        if 1 < g < n:
-            return g
-        c += 1
+        if divisor == n:
+            # The batch product picked up both factors (or the cycle
+            # closed): replay that batch one step at a time.
+            divisor = 1
+            replayed = 0
+            while divisor == 1 and replayed <= RHO_BATCH + 2:
+                saved = (saved * saved + constant) % n
+                divisor = gcd(anchor - saved, n)
+                replayed += 1
+        if 1 < divisor < n:
+            return divisor
+        constant += 1
 
 
-def collect(n, factors):
-    """Add the prime factorisation of n (> 1, small factors stripped)
-    into the dict `factors` mapping prime -> exponent."""
-    stack = [n]
+def collect(m, factors):
+    """Merge the factorisation of m into the dict `factors`.
+
+    m exceeds 1 and has no prime factor at or below 997; every piece
+    split off it (rho divisor, square root, cube root) inherits that
+    property, which is what makes the below-10^6 shortcut sound: a
+    composite there would need a prime factor below 1000.
+    """
+    stack = [m]
     while stack:
-        m = stack.pop()
-        if m == 1:
+        piece = stack.pop()
+        if piece == 1:
             continue
-        if m < 1000000:
-            # Every prime factor of m exceeds 997 (sigma stripped the
-            # rest, and splits/roots inherit that), so a composite m
-            # would be at least 1009^2 > 10^6: m itself is prime.
-            factors[m] = factors.get(m, 0) + 1
+        if piece < 1000000:
+            factors[piece] = factors.get(piece, 0) + 1
             continue
-        root = isqrt(m)
-        if root * root == m:
-            # Factor the root once, then double its exponents.  The
-            # root inherits the "no factor <= 997" property, and
-            # collect() handles it like any other leftover.
+        root = isqrt(piece)
+        if root * root == piece:
+            # Factor the root once and double its exponents.
             sub = {}
             collect(root, sub)
-            for p, e in sub.items():
-                factors[p] = factors.get(p, 0) + 2 * e
+            for prime, exponent in sub.items():
+                factors[prime] = factors.get(prime, 0) + 2 * exponent
             continue
-        # Perfect cube (a prime above 1000 cubed, say): the float cube
-        # root is within a couple of units at this size, and checking
-        # the neighbours exactly costs far less than either the
-        # Miller-Rabin test below or rho's ~sqrt(p) iterations, so it
-        # goes first.  Squares were handled above; higher odd powers
-        # of a large prime do not fit under 2^62.
-        approx = round(m ** (1.0 / 3.0))
-        for cand in (approx - 2, approx - 1, approx, approx + 1, approx + 2):
-            if cand > 1 and cand * cand * cand == m:
-                sub = {}
-                collect(cand, sub)
-                for p, e in sub.items():
-                    factors[p] = factors.get(p, 0) + 3 * e
-                break
-        else:
-            if is_prime(m):
-                factors[m] = factors.get(m, 0) + 1
-                continue
-            d = rho_split(m)
-            stack.append(d)
-            stack.append(m // d)
-
-
-def sigma(n):
-    """Sum of all positive divisors of n."""
-    factors = {}
-    m = n
-    proven_prime = False
-    for p in SMALL_PRIMES:
-        if p * p > m:
-            # No prime at or below sqrt(m) divides m: m is prime and
-            # the primorial gcd below would only confirm it.
-            proven_prime = m > 1
-            break
-        if m % p == 0:
-            e = 0
-            while m % p == 0:
-                m //= p
-                e += 1
-            factors[p] = e
-            if m == 1:
-                break
-    if m > 1 and not proven_prime:
-        # One gcd against the primorial of 101..997: the result holds
-        # each prime in that range dividing m, once.  Factor that
-        # (small) gcd by trial division and divide the full powers
-        # out of m.
-        g = gcd(m, MID_PRIMORIAL)
-        if g > 1:
-            rest = g
-            for p in MID_PRIMES:
-                if p * p > rest:
+        if is_prime(piece):
+            factors[piece] = factors.get(piece, 0) + 1
+            continue
+        # Composite: a perfect cube (the cube of a prime above 997,
+        # say) would otherwise cost rho about sqrt(root) steps.  The
+        # float cube root is within a couple of units at this size,
+        # and the neighbours are checked exactly.  Cubes at or below
+        # 10^9 cannot occur here -- their root would be at most 1000
+        # and would contribute a prime factor at or below 997 -- so
+        # the float work is skipped for smaller pieces.  Checking
+        # after Miller-Rabin means primes never pay for it.
+        if piece > 1000000000:
+            approx = round(piece ** (1.0 / 3.0))
+            for cand in (approx - 2, approx - 1, approx,
+                         approx + 1, approx + 2):
+                if cand > 1 and cand * cand * cand == piece:
+                    sub = {}
+                    collect(cand, sub)
+                    for prime, exponent in sub.items():
+                        factors[prime] = (
+                            factors.get(prime, 0) + 3 * exponent
+                        )
                     break
-                if rest % p == 0:
-                    rest //= p
-                    e = 0
-                    while m % p == 0:
-                        m //= p
-                        e += 1
-                    factors[p] = e
-                    if rest == 1:
-                        break
-            if rest > 1:
-                # rest is prime: a composite rest would show a factor
-                # at or below its square root in the loop above.
-                e = 0
-                while m % rest == 0:
-                    m //= rest
-                    e += 1
-                factors[rest] = e
-    if m > 1:
-        if proven_prime or m < 1000000:
-            # Either trial division proved it, or no prime factor at
-            # or below 997 remains and a composite below 10^6 would
-            # need one: m is prime.
-            factors[m] = factors.get(m, 0) + 1
+            else:
+                divisor = rho_factor(piece)
+                stack.append(divisor)
+                stack.append(piece // divisor)
         else:
-            collect(m, factors)
+            divisor = rho_factor(piece)
+            stack.append(divisor)
+            stack.append(piece // divisor)
+
+
+def _series(prime, exponent):
+    """1 + prime + ... + prime**exponent (exponent >= 1)."""
+    if exponent == 1:
+        return prime + 1
+    return (pow(prime, exponent + 1) - 1) // (prime - 1)
+
+
+def sigma(n, _gcd=gcd, _primorial=PRIMORIAL, _primes=PRIMES):
+    """Sum of all positive divisors of n (2 <= n < 2^62).
+
+    The primorial, prime tuple and gcd are bound as default arguments
+    purely so the hot loop below reads locals instead of globals.
+    """
     total = 1
-    for p, e in factors.items():
-        # 1 + p + ... + p^e; the e == 1 case is the common one.
-        total *= p + 1 if e == 1 else (pow(p, e + 1) - 1) // (p - 1)
+    rest = n
+    common = _gcd(rest, _primorial)
+    if common > 1:
+        # `common` holds each prime factor of n up to 997 exactly
+        # once.  Split it by trial division; once the remaining
+        # cofactor drops below the square of the next prime it is
+        # itself prime, so the loop usually ends long before 997.
+        # The first division of `rest` by each prime found is known
+        # to succeed, so the exponent starts at 1 and the series
+        # factor is inlined rather than called.
+        leftover = common
+        for prime in _primes:
+            if prime * prime > leftover:
+                break
+            if leftover % prime == 0:
+                leftover //= prime
+                rest //= prime
+                exponent = 1
+                while rest % prime == 0:
+                    rest //= prime
+                    exponent += 1
+                total *= (
+                    prime + 1 if exponent == 1
+                    else (pow(prime, exponent + 1) - 1) // (prime - 1)
+                )
+                if leftover == 1:
+                    break
+        if leftover > 1:
+            rest //= leftover
+            exponent = 1
+            while rest % leftover == 0:
+                rest //= leftover
+                exponent += 1
+            total *= (
+                leftover + 1 if exponent == 1
+                else (pow(leftover, exponent + 1) - 1) // (leftover - 1)
+            )
+    if rest > 1:
+        if rest < 1000000:
+            # No prime factor at or below 997 remains, and a
+            # composite below 10^6 would need one: rest is prime.
+            total *= rest + 1
+        else:
+            factors = {}
+            collect(rest, factors)
+            for prime, exponent in factors.items():
+                total *= _series(prime, exponent)
     return total
 
 
@@ -266,8 +296,8 @@ def main():
             if entry.name.endswith(".in"):
                 name = entry.name
                 break
-    with open(os.path.join(in_dir, name), "rb") as fh:
-        tokens = fh.read().split()
+    with open(os.path.join(in_dir, name), "rb") as handle:
+        tokens = handle.read().split()
     count = int(tokens[0]) if tokens else 0
     cache = {}
     lines = []
@@ -280,10 +310,10 @@ def main():
         lines.append(str(answer))
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, name[:-3] + ".out")
-    with open(out_path, "w") as fh:
-        fh.write("\n".join(lines))
+    with open(out_path, "w") as handle:
+        handle.write("\n".join(lines))
         if lines:
-            fh.write("\n")
+            handle.write("\n")
     os.chmod(out_path, 0o644)
 
 
